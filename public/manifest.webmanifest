@@ -2,7 +2,7 @@
   "name": "Wordly 英文單字複習",
   "short_name": "Wordly",
   "description": "管理多個英文單字集並用抽認卡複習",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#f5f7ff",
   "theme_color": "#5b5ce2",
