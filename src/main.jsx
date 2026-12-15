@@ -5,6 +5,7 @@ import { completeMagicLinkCallback, fetchUserData, isSupabaseConfigured, request
 import './styles.css';
 
 const STORAGE_KEY = 'wordly-vocab-v1';
+const SYNCED_ACCOUNT_KEY = 'wordly-synced-account-v1';
 const sampleSets = [
   {
     id: 'set-toeic', name: 'TOEIC 高頻單字', exam: '多益', description: '職場與閱讀高頻核心字彙', accent: 'purple',
@@ -77,9 +78,16 @@ function App() {
         const savedLocal = localStorage.getItem(STORAGE_KEY);
         const localData = savedLocal ? JSON.parse(savedLocal) : loadData();
         if (cloud?.data && savedLocal) {
-          setSyncChoice({ local: localData, cloud: cloud.data, updatedAt: cloud.updated_at });
+          if (localStorage.getItem(SYNCED_ACCOUNT_KEY) === currentSession.user.id) {
+            setData(cloud.data);
+            setSyncReady(true);
+            setSyncStatus('synced');
+          } else {
+            setSyncChoice({ local: localData, cloud: cloud.data, updatedAt: cloud.updated_at });
+          }
         } else if (cloud?.data) {
           setData(cloud.data);
+          localStorage.setItem(SYNCED_ACCOUNT_KEY, currentSession.user.id);
           setSyncReady(true);
           setSyncStatus('synced');
         } else {
@@ -158,6 +166,7 @@ function App() {
     setData(chosen);
     try {
       if (source === 'local' || !syncChoice.cloud) await saveUserData(session, chosen);
+      localStorage.setItem(SYNCED_ACCOUNT_KEY, session.user.id);
       setSyncChoice(null);
       setSyncReady(true);
       setSyncStatus('synced');
