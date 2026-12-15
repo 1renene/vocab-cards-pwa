@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import * as XLSX from 'xlsx';
+import { completeMagicLinkCallback, fetchUserData, isSupabaseConfigured, requestMagicLink, saveUserData, signOut } from './supabase.js';
 import './styles.css';
 
 const STORAGE_KEY = 'wordly-vocab-v1';
@@ -48,9 +49,66 @@ function App() {
   const [showSetForm, setShowSetForm] = useState(false);
   const [importState, setImportState] = useState({ file: null, rows: [], errors: [], name: '', exam: '', target: 'new' });
   const [notice, setNotice] = useState('');
+  const [session, setSession] = useState(null);
+  const [authStatus, setAuthStatus] = useState('checking');
+  const [syncStatus, setSyncStatus] = useState('local');
+  const [syncReady, setSyncReady] = useState(false);
+  const [syncChoice, setSyncChoice] = useState(null);
+  const [showAccount, setShowAccount] = useState(false);
+  const [email, setEmail] = useState('');
+  const [magicLinkSent, setMagicLinkSent] = useState(false);
+  const [authError, setAuthError] = useState('');
   const currentSet = data.sets.find(s => s.id === data.currentSetId) || data.sets[0];
 
-  useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }, [data]);
+  useEffect(() => {
+    let active = true;
+    async function initializeSync() {
+      if (!isSupabaseConfigured) { setAuthStatus('unconfigured'); setSyncReady(true); return; }
+      setAuthStatus('checking');
+      try {
+        const currentSession = await completeMagicLinkCallback();
+        if (!active) return;
+        setSession(currentSession);
+        if (!currentSession) { setAuthStatus('signed-out'); setSyncReady(true); return; }
+        setAuthStatus('signed-in');
+        setSyncStatus('checking');
+        const cloud = await fetchUserData(currentSession);
+        if (!active) return;
+        const savedLocal = localStorage.getItem(STORAGE_KEY);
+        const localData = savedLocal ? JSON.parse(savedLocal) : loadData();
+        if (cloud?.data && savedLocal) {
+          setSyncChoice({ local: localData, cloud: cloud.data, updatedAt: cloud.updated_at });
+        } else if (cloud?.data) {
+          setData(cloud.data);
+          setSyncReady(true);
+          setSyncStatus('synced');
+        } else {
+          setSyncChoice({ local: localData, cloud: null });
+        }
+      } catch (error) {
+        if (!active) return;
+        const savedSession = localStorage.getItem('wordly-supabase-session-v1');
+        setAuthStatus(savedSession ? 'signed-in' : 'signed-out');
+        setSession(savedSession ? JSON.parse(savedSession) : null);
+        setSyncStatus(savedSession ? 'error' : 'local');
+        setAuthError(error.message || '無法連線 Supabase，請檢查設定。');
+        setSyncReady(true);
+      }
+    }
+    initializeSync();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!syncReady) return;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (!session || !isSupabaseConfigured) return;
+    setSyncStatus('syncing');
+    const timer = setTimeout(async () => {
+      try { await saveUserData(session, data); setSyncStatus('synced'); }
+      catch (error) { setSyncStatus('error'); setAuthError(error.message || '同步失敗，請稍後再試。'); }
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [data, session, syncReady]);
   useEffect(() => { if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {}); }, []);
   useEffect(() => { setCardIndex(0); setRevealed(false); }, [data.currentSetId, reviewFilter]);
   useEffect(() => { if (notice) { const t = setTimeout(() => setNotice(''), 3200); return () => clearTimeout(t); } }, [notice]);
@@ -89,13 +147,38 @@ function App() {
   async function handleFile(file) { if (!file) return; try { let rows; if (file.name.toLowerCase().endsWith('.csv')) rows = parseCSV(await file.text()); else { const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' }); rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { defval: '' }); } const result = normalizeRows(rows); setImportState(p => ({ ...p, file, rows: result.rows, errors: result.errors, name: p.name || file.name.replace(/\.(xlsx|xls|csv)$/i, '') })); } catch { setImportState(p => ({ ...p, file, rows: [], errors: ['檔案無法解析，請確認欄位格式。'] })); } }
   function commitImport() { if (!importState.rows.length) return; const target = importState.target === 'new' ? null : data.sets.find(s => s.id === importState.target); const newCards = importState.rows.map(r => ({ id: uid('card'), word: r.word, definition: r.english_definition, meaning: r.chinese_meaning, pos: r.part_of_speech, tags: r.tags ? r.tags.split(/[;,，、]/).map(x => x.trim()).filter(Boolean) : [], example: r.example_sentence, exampleTranslation: r.example_translation, note: r.note, marked: false, streak: 0, ease: 2.5, nextReview: null, lastResult: null })); if (target) { updateSet(target.id, s => ({ ...s, cards: [...s.cards, ...newCards] })); } else { const next = { id: uid('set'), name: importState.name || '新單字集', exam: importState.exam || '自訂', description: `${newCards.length} 個單字`, accent: ['purple', 'orange', 'teal'][data.sets.length % 3], cards: newCards }; setData(p => ({ ...p, sets: [...p.sets, next], currentSetId: next.id })); } setImportState({ file: null, rows: [], errors: [], name: '', exam: '', target: 'new' }); setTab('sets'); setNotice(`已匯入 ${newCards.length} 個單字`); }
   function exportSet() { const rows = currentSet.cards.map(c => ({ word: c.word, english_definition: c.definition, chinese_meaning: c.meaning, part_of_speech: c.pos, example_sentence: c.example, example_translation: c.exampleTranslation, tags: c.tags.join('; '), note: c.note })); const csv = [Object.keys(rows[0] || {}).join(','), ...rows.map(r => Object.values(r).map(v => `"${String(v || '').replaceAll('"', '""')}"`).join(','))].join('\n'); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([new TextEncoder().encode('\uFEFF' + csv)], { type: 'text/csv;charset=utf-8' })); a.download = `${currentSet.name}.csv`; a.click(); URL.revokeObjectURL(a.href); }
+  async function handleMagicLink(e) {
+    e.preventDefault(); setAuthError('');
+    try { await requestMagicLink(email.trim()); setMagicLinkSent(true); }
+    catch (error) { setAuthError(error.message || '登入信寄送失敗。'); }
+  }
+  async function chooseSyncSource(source) {
+    if (!syncChoice) return;
+    const chosen = source === 'cloud' && syncChoice.cloud ? syncChoice.cloud : syncChoice.local;
+    setData(chosen);
+    try {
+      if (source === 'local' || !syncChoice.cloud) await saveUserData(session, chosen);
+      setSyncChoice(null);
+      setSyncReady(true);
+      setSyncStatus('synced');
+      setNotice(source === 'cloud' && syncChoice.cloud ? '已載入雲端單字與進度' : '已將此裝置資料上傳至雲端');
+    } catch (error) { setData(syncChoice.local); setSyncStatus('error'); setAuthError(error.message || '資料同步失敗。'); }
+  }
+  async function handleSignOut() {
+    await signOut(session);
+    setSession(null); setAuthStatus('signed-out'); setSyncReady(false); setSyncStatus('local'); setShowAccount(false); setNotice('已登出，資料仍保留在這台裝置');
+    setTimeout(() => setSyncReady(true), 0);
+  }
+  const syncLabel = syncStatus === 'syncing' || syncStatus === 'checking' ? '同步中…' : syncStatus === 'synced' ? '已同步' : syncStatus === 'error' ? '同步有問題' : session ? '已登入' : '儲存於本機';
 
   return <div className="app-shell">
-    <header className="topbar"><div className="brand"><div className="brand-mark"><span>W</span></div><div><strong>wordly</strong><small>Vocabulary studio</small></div></div><div className="top-actions"><span className="sync-pill"><i /> 已儲存於本機</span><button className="avatar" aria-label="帳號">林</button></div></header>
+    <header className="topbar"><div className="brand"><div className="brand-mark"><span>W</span></div><div><strong>wordly</strong><small>Vocabulary studio</small></div></div><div className="top-actions"><span className={`sync-pill ${syncStatus === 'error' ? 'sync-error' : ''}`}><i /> {syncLabel}</span><button className="account-button" onClick={() => { setShowAccount(true); setAuthError(''); }} aria-label="帳號與同步設定">{session ? session.user.email : '登入同步'}</button></div></header>
     <div className="app-body">
-      <aside className="sidebar"><div className="set-switcher"><span className="eyebrow">正在複習</span><button className="active-set" onClick={() => setTab('sets')}><span className={`set-dot ${currentSet?.accent}`} /><span><b>{currentSet?.name}</b><small>{currentSet?.exam} · {allCards.length} 個單字</small></span><Icon name="chevron" size={17} /></button></div><nav><button className={tab === 'home' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('home')}><Icon name="home" />總覽<span>{dueCount}</span></button><button className={tab === 'review' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('review')}><Icon name="cards" />開始複習</button><button className={tab === 'library' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('library')}><Icon name="library" />單字整理</button><button className={tab === 'sets' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('sets')}><Icon name="plus" />我的單字集</button><button className={tab === 'import' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('import')}><Icon name="upload" />匯入單字</button></nav><div className="sidebar-footer"><div className="week-mini"><span>本週學習</span><b>{allCards.length ? Math.round((masteredCount / allCards.length) * 100) : 0}%</b><div className="progress"><i style={{ width: `${allCards.length ? (masteredCount / allCards.length) * 100 : 0}%` }} /></div><small>{masteredCount} / {allCards.length} 已熟悉</small></div><p>登入同步功能<br /><span>即將推出 · Supabase</span></p></div></aside>
+      <aside className="sidebar"><div className="set-switcher"><span className="eyebrow">正在複習</span><button className="active-set" onClick={() => setTab('sets')}><span className={`set-dot ${currentSet?.accent}`} /><span><b>{currentSet?.name}</b><small>{currentSet?.exam} · {allCards.length} 個單字</small></span><Icon name="chevron" size={17} /></button></div><nav><button className={tab === 'home' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('home')}><Icon name="home" />總覽<span>{dueCount}</span></button><button className={tab === 'review' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('review')}><Icon name="cards" />開始複習</button><button className={tab === 'library' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('library')}><Icon name="library" />單字整理</button><button className={tab === 'sets' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('sets')}><Icon name="plus" />我的單字集</button><button className={tab === 'import' ? 'nav-item active' : 'nav-item'} onClick={() => setTab('import')}><Icon name="upload" />匯入單字</button></nav><div className="sidebar-footer"><div className="week-mini"><span>本週學習</span><b>{allCards.length ? Math.round((masteredCount / allCards.length) * 100) : 0}%</b><div className="progress"><i style={{ width: `${allCards.length ? (masteredCount / allCards.length) * 100 : 0}%` }} /></div><small>{masteredCount} / {allCards.length} 已熟悉</small></div><p>資料狀態<br /><span>{syncLabel}</span></p></div></aside>
       <main className="main-content">{tab === 'home' && <Home currentSet={currentSet} allCards={allCards} dueCount={dueCount} hardCount={hardCount} masteredCount={masteredCount} setTab={setTab} setReviewFilter={setReviewFilter} />}{tab === 'review' && <Review cards={reviewCards} card={activeCard} filter={reviewFilter} setFilter={setReviewFilter} revealed={revealed} setRevealed={setRevealed} onAnswer={answer} onToggle={() => activeCard && toggleMarked(activeCard.id)} onBack={() => setTab('home')} position={Math.min(cardIndex + 1, reviewCards.length)} />}{tab === 'library' && <Library cards={filteredCards} allCards={allCards} filter={reviewFilter} setFilter={setReviewFilter} search={search} setSearch={setSearch} onToggle={toggleMarked} onEdit={setEditingCardId} onExport={exportSet} />}{tab === 'sets' && <Sets data={data} currentSet={currentSet} selectSet={selectSet} setShowSetForm={setShowSetForm} showSetForm={showSetForm} addSet={addSet} updateSet={updateSet} setData={setData} setTab={setTab} />}{tab === 'import' && <ImportPage state={importState} setState={setImportState} onFile={handleFile} onCommit={commitImport} sets={data.sets} />}</main>
     </div>{notice && <div className="toast"><Icon name="check" size={17} />{notice}</div>}
+    {showAccount && <AccountDialog configured={isSupabaseConfigured} session={session} status={authStatus} email={email} setEmail={setEmail} error={authError} sent={magicLinkSent} onSend={handleMagicLink} onClose={() => setShowAccount(false)} onSignOut={handleSignOut} onRefresh={async () => { try { setSyncStatus('checking'); const remote = await fetchUserData(session); if (remote?.data) setSyncChoice({ local: JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null') || data, cloud: remote.data, updatedAt: remote.updated_at }); else setNotice('雲端目前沒有其他資料'); } catch (error) { setAuthError(error.message); setSyncStatus('error'); } }} />}
+    {syncChoice && <SyncChoiceDialog choice={syncChoice} onChoose={chooseSyncSource} />}
     {editingCardId && <EditCardDialog card={allCards.find(c => c.id === editingCardId)} onClose={() => setEditingCardId(null)} onSave={fields => saveCardEdit(editingCardId, fields)} />}
   </div>
 }
@@ -121,6 +204,16 @@ function EditCardDialog({ card, onClose, onSave }) {
     if (issue) setError(issue);
   }
   return <div className="dialog-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="edit-dialog" role="dialog" aria-modal="true" aria-labelledby="edit-card-title"><div className="edit-dialog-header"><div><span className="eyebrow">EDIT VOCABULARY</span><h2 id="edit-card-title">編輯單字</h2></div><button type="button" className="dialog-close" onClick={onClose} aria-label="關閉編輯視窗">×</button></div><form onSubmit={submit}><div className="edit-fields"><label>英文單字 <em>必填</em><input name="word" defaultValue={card.word} required autoFocus /></label><label>詞性<input name="pos" defaultValue={card.pos} placeholder="例如 noun、verb" /></label><label className="wide">英文解釋 <em>必填</em><textarea name="definition" defaultValue={card.definition} rows="2" required /></label><label className="wide">中文意思 <em>必填</em><textarea name="meaning" defaultValue={card.meaning} rows="2" required /></label><label className="wide">英文例句<textarea name="example" defaultValue={card.example} rows="2" /></label><label className="wide">例句翻譯<textarea name="exampleTranslation" defaultValue={card.exampleTranslation} rows="2" /></label><label>標籤<input name="tags" defaultValue={(card.tags || []).join('; ')} placeholder="多益; Unit 1" /></label><label>備註<input name="note" defaultValue={card.note} /></label></div>{error && <p className="form-error" role="alert">{error}</p>}<div className="edit-actions"><button type="button" className="ghost-button" onClick={onClose}>取消</button><button className="primary-button" type="submit"><Icon name="check" size={16} />儲存變更</button></div></form></section></div>;
+}
+
+function AccountDialog({ configured, session, status, email, setEmail, error, sent, onSend, onClose, onSignOut, onRefresh }) {
+  return <div className="dialog-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="edit-dialog account-dialog" role="dialog" aria-modal="true" aria-labelledby="account-title"><div className="edit-dialog-header"><div><span className="eyebrow">ACCOUNT & SYNC</span><h2 id="account-title">帳號與同步</h2></div><button type="button" className="dialog-close" onClick={onClose} aria-label="關閉帳號設定">×</button></div>{!configured ? <div className="account-message"><p>網站尚未設定 Supabase。部署者需在 GitHub Actions 加入 <code>VITE_SUPABASE_URL</code> 與 <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> secrets，重新部署後即可登入。</p><p>你的單字目前仍保存在這台裝置。</p></div> : session ? <><div className="account-message"><b>{session.user.email}</b><p>同步狀態：{status === 'checking' ? '正在連線…' : '使用 Supabase 保存在你的私人帳號中。'}</p>{error && <p className="form-error" role="alert">{error}</p>}</div><div className="edit-actions"><button type="button" className="ghost-button" onClick={onSignOut}>登出</button><button type="button" className="primary-button" onClick={onRefresh}>檢查雲端資料</button></div></> : <form onSubmit={onSend}><div className="account-message"><p>輸入 Email，我們會寄送一次性登入連結。登入後可在不同裝置同步單字集與複習進度。</p><label className="account-email-label">Email<input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="name@example.com" /></label>{sent && <p className="success-message" role="status">登入信已寄出，請在此裝置的瀏覽器開啟信中連結。</p>}{error && <p className="form-error" role="alert">{error}</p>}{status === 'checking' && <p role="status">正在確認登入狀態…</p>}</div><div className="edit-actions"><button type="button" className="ghost-button" onClick={onClose}>稍後</button><button type="submit" className="primary-button">寄送登入連結</button></div></form>}</section></div>;
+}
+
+function SyncChoiceDialog({ choice, onChoose }) {
+  const localCount = choice.local?.sets?.reduce((n, set) => n + (set.cards?.length || 0), 0) || 0;
+  const cloudCount = choice.cloud?.sets?.reduce((n, set) => n + (set.cards?.length || 0), 0) || 0;
+  return <div className="dialog-backdrop sync-choice-backdrop"><section className="edit-dialog sync-choice-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-choice-title"><span className="eyebrow">FIRST SYNC</span><h2 id="sync-choice-title">選擇要使用哪份資料</h2><p className="sync-choice-intro">{choice.cloud ? '這個帳號與此裝置各有一份單字資料。請選擇要保留的版本，選擇後會同步到所有裝置。' : '把這台裝置的單字與複習進度上傳至你的私人雲端帳號。'}</p>{choice.updatedAt && <p className="cloud-updated">雲端更新時間：{new Date(choice.updatedAt).toLocaleString('zh-TW')}</p>}<div className="sync-choice-options"><button onClick={() => onChoose('local')}><b>{choice.cloud ? '使用這台裝置的資料' : '上傳這台裝置的資料'}</b><span>{choice.local?.sets?.length || 0} 個單字集 · {localCount} 個單字</span><small>{choice.cloud ? '上傳此版本，取代雲端資料' : '雲端將保存這份資料供其他裝置同步'}</small></button>{choice.cloud && <button onClick={() => onChoose('cloud')}><b>使用雲端資料</b><span>{choice.cloud.sets?.length || 0} 個單字集 · {cloudCount} 個單字</span><small>下載此版本到這台裝置</small></button>}</div></section></div>;
 }
 
 function Sets({ data, currentSet, selectSet, setShowSetForm, showSetForm, addSet, updateSet, setData, setTab }) { function removeSet(id) { if (data.sets.length === 1) return; if (!confirm('確定要刪除這個單字集嗎？')) return; setData(p => ({ ...p, sets: p.sets.filter(s => s.id !== id), currentSetId: p.currentSetId === id ? p.sets.find(s => s.id !== id).id : p.currentSetId })); } return <><PageTitle eyebrow="資料管理" title="我的單字集" description="為不同考試、教材與學期建立獨立的複習空間。" action={<button className="primary-button" onClick={() => setShowSetForm(true)}><Icon name="plus" size={17} />新增單字集</button>} /><div className="set-tip"><Icon name="library" size={20} /><div><b>一個單字集，一個目標</b><p>多益、學校考試或自己的主題字彙都可以分開管理；每個單字集的複習進度也會獨立保存。</p></div></div>{showSetForm && <form className="new-set-form" onSubmit={addSet}><div><span className="eyebrow">NEW COLLECTION</span><h2>建立新的單字集</h2></div><label>單字集名稱<input name="name" required placeholder="例如：TOEIC 700 分核心字彙" autoFocus /></label><label>考試或用途<input name="exam" placeholder="例如：多益、學校期中" /></label><label>簡短描述<input name="description" placeholder="這組單字要用在哪裡？" /></label><div className="form-actions"><button type="button" className="ghost-button" onClick={() => setShowSetForm(false)}>取消</button><button className="primary-button">建立單字集</button></div></form>}<div className="set-grid">{data.sets.map(set => { const marked = set.cards.filter(c => c.marked).length; const mastered = set.cards.filter(c => c.streak >= 3).length; return <div className={`set-card ${currentSet.id === set.id ? 'selected' : ''}`} key={set.id}><div className="set-card-header"><span className={`set-dot ${set.accent}`} /><button className="icon-button" onClick={() => removeSet(set.id)} aria-label={`刪除 ${set.name}`}><Icon name="trash" size={17} /></button></div><button className="set-card-body" onClick={() => selectSet(set.id)}><span className="eyebrow">{set.exam}</span><h2>{set.name}</h2><p>{set.description}</p><div className="set-meta"><span>{set.cards.length} 個單字</span><span>{marked} 個不熟</span></div><div className="progress"><i style={{ width: `${set.cards.length ? (mastered / set.cards.length) * 100 : 0}%` }} /></div></button><div className="set-card-actions"><button onClick={() => { selectSet(set.id); setTab('review'); }}>開始複習 <Icon name="arrow" size={15} /></button><button onClick={() => { selectSet(set.id); setTab('import'); }}>加入單字</button></div></div>})}</div></> }

@@ -4,3 +4,6 @@ dist
 .env
 .env.*
 !.env.example
+english_final_exam_vocabulary.xlsx
+english_final_exam_vocabulary.csv
+english_final_exam_vocabulary.xlsx.inspect.ndjson

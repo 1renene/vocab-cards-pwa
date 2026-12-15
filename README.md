@@ -46,8 +46,25 @@ npm run preview
 
 在「單字整理」中選擇「編輯」，可以修改英文單字、詞性、英文解釋、中文意思、例句、例句翻譯、標籤與備註。單字、英文解釋與中文意思為必填。系統會阻擋同一單字集內重複的「單字＋詞性」，並保留該單字原有的複習進度與不熟標記。
 
-## 目前資料保存方式
+## Supabase 登入與跨裝置同步
 
-目前使用瀏覽器 `localStorage`，重新整理或關閉瀏覽器後仍會保留。匯出功能可下載目前單字集的 CSV 備份。
+資料預設保存在瀏覽器 `localStorage`。設定 Supabase 後，可用 Email magic link 登入，把單字集和複習進度同步到自己的帳號。
 
-Supabase 登入與跨裝置同步尚未接線；`.env.example` 已預留 URL 與 anon key 欄位，下一階段可在不改變單字集資料模型的前提下加入。
+### Supabase 專案設定
+
+1. 在 Supabase 專案的 SQL Editor 執行 [`supabase/schema.sql`](supabase/schema.sql)。資料表啟用 RLS，每個登入者只能讀寫自己的資料。
+2. 在 Authentication > URL Configuration，將 Site URL 設為 `https://1renene.github.io/vocab-cards-pwa/`，並把此網址加入 Redirect URLs。測試本機時也加入 `http://localhost:5173/`。
+3. 本機開發時複製 `.env.example` 為 `.env.local`，填入 Project URL 與 Publishable key：
+
+   ```env
+   VITE_SUPABASE_URL=https://你的-project-ref.supabase.co
+   VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
+   ```
+
+4. GitHub Pages 部署時，在 repo 的 Settings > Secrets and variables > Actions 新增 repository secrets：`VITE_SUPABASE_URL` 與 `VITE_SUPABASE_PUBLISHABLE_KEY`。修改 secrets 後需重新執行 Pages workflow。
+
+Publishable key 是瀏覽器端使用的公開金鑰，權限由 RLS 保護。絕不可將 `service_role` key 或資料庫密碼放進前端、`.env` 或 GitHub Actions 的 `VITE_` 變數。
+
+### 首次同步
+
+登入後，若本機與雲端各有資料，Wordly 會詢問要採用哪一份。選擇本機資料會上傳並取代雲端版本；選擇雲端資料會下載並取代目前裝置上的 Wordly 資料。這是整份資料的單向選擇，不會自動合併兩份內容。使用其他裝置前，請先在原裝置登入並完成首次上傳。
